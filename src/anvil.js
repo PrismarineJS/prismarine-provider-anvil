@@ -21,8 +21,18 @@ module.exports = (mcVersion) => {
       let region = this.regions[name]
       if (region === undefined) {
         region = new RegionFile(name)
+        const initPromise = region.initialize()
         this.regions[name] = region
-        await region.initialize()
+        try {
+          await initPromise
+        } catch (err) {
+          if (this.regions[name] === region) {
+            delete this.regions[name]
+          }
+          throw err
+        }
+      } else {
+        await region.ini
       }
       return region
     }
@@ -60,13 +70,13 @@ module.exports = (mcVersion) => {
           }
         }
       }
-      const toRet = await Promise.all(chunks)
-      await region.file.close()
-      return toRet
+      return Promise.all(chunks)
     }
 
     async close () {
-      return Promise.all(Object.keys(this.regions).map(name => this.regions[name].file.close()))
+      const regions = Object.values(this.regions)
+      this.regions = {}
+      return Promise.all(regions.map(region => region.close()))
     }
   }
 
