@@ -42,21 +42,21 @@ class RegionFile {
       this.lastModified = stat.mtime
     }
 
-    if (stat.size < RegionFile.SECTOR_BYTES) {
-      await this.file.write(createFilledBuffer(RegionFile.SECTOR_BYTES, 0), 0, RegionFile.SECTOR_BYTES, 0)
-      await this.file.write(createFilledBuffer(RegionFile.SECTOR_BYTES, 0), 0, RegionFile.SECTOR_BYTES, RegionFile.SECTOR_BYTES)
-
-      this.sizeDelta += RegionFile.SECTOR_BYTES * 2
-    }
-
-    if ((stat.size & 0xfff) !== 0) {
+    let fileSize = stat.size
+    if (fileSize < RegionFile.SECTOR_BYTES * 2) {
+      const missing = RegionFile.SECTOR_BYTES * 2 - fileSize
+      await this.file.write(createFilledBuffer(missing, 0), 0, missing, fileSize)
+      this.sizeDelta += missing
+      fileSize += missing
+    } else if ((fileSize & 0xfff) !== 0) {
       /* the file size is not a multiple of 4KB, grow it */
-      const remaining = RegionFile.SECTOR_BYTES - stat.size & 0xfff
-      await this.file.write(createFilledBuffer(remaining, 0), 0, remaining, stat.size)
+      const remaining = RegionFile.SECTOR_BYTES - (fileSize & 0xfff)
+      await this.file.write(createFilledBuffer(remaining, 0), 0, remaining, fileSize)
+      fileSize += remaining
     }
 
     /* set up the available sector map */
-    const nSectors = stat.size / RegionFile.SECTOR_BYTES
+    const nSectors = fileSize / RegionFile.SECTOR_BYTES
     this.sectorFree = []
 
     for (let i = 0; i < nSectors; ++i) {
@@ -70,9 +70,9 @@ class RegionFile {
     for (let i = 0; i < RegionFile.SECTOR_INTS; ++i) {
       const offset = offsets.readUInt32BE(i * 4)
       this.offsets[i] = offset
-      if (offset !== 0 && (offset >> 8) + (offset & 0xFF) <= this.sectorFree.length) {
+      if (offset !== 0 && (offset >>> 8) + (offset & 0xFF) <= this.sectorFree.length) {
         for (let sectorNum = 0; sectorNum < (offset & 0xFF); ++sectorNum) {
-          this.sectorFree[(offset >> 8) + sectorNum] = false
+          this.sectorFree[(offset >>> 8) + sectorNum] = false
         }
       }
     }
@@ -106,7 +106,7 @@ class RegionFile {
       return null
     }
 
-    const sectorNumber = offset >> 8
+    const sectorNumber = offset >>> 8
     const numSectors = offset & 0xFF
 
     if (sectorNumber + numSectors > this.sectorFree.length) {
@@ -120,7 +120,7 @@ class RegionFile {
       throw new Error('wrong length ' + length)
     }
 
-    if (length > RegionFile.SECTOR_BYTES * numSectors) {
+    if (4 + length > RegionFile.SECTOR_BYTES * numSectors) {
       RegionFile.debug('READ' + x + ',' + z + ' invalid length: ' + length + ' > 4096 * ' + numSectors)
       return null
     }
@@ -141,21 +141,25 @@ class RegionFile {
   }
 
   async write (x, z, nbtData) {
-    this.q = this.q.then(() => this._write(x, z, nbtData))
-    await this.q
+    const next = this.q.then(() => this._write(x, z, nbtData))
+    this.q = next.catch(() => {})
+    await next
   }
 
   /* write a chunk at (x,z) with length bytes of data to disk */
   async _write (x, z, nbtData) {
     await this.ini
+    if (RegionFile.outOfBounds(x, z)) {
+      throw new Error('WRITE ' + x + ',' + z + ' out of bounds')
+    }
     const uncompressedData = nbt.writeUncompressed(nbtData)
     const data = await deflateAsync(uncompressedData)
 
     const length = data.length + 1
     const offset = this.getOffset(x, z)
-    let sectorNumber = offset >> 8
+    let sectorNumber = offset >>> 8
     const sectorsAllocated = offset & 0xFF
-    const sectorsNeeded = Math.floor((length + RegionFile.CHUNK_HEADER_SIZE) / RegionFile.SECTOR_BYTES) + 1
+    const sectorsNeeded = Math.ceil((4 + length) / RegionFile.SECTOR_BYTES)
 
     // maximum chunk size is 1MB
     if (sectorsNeeded >= 256) {
@@ -196,7 +200,7 @@ class RegionFile {
         RegionFile.debug('SAVE ' + x + ', ' + z + ', ' + length + ' reuse')
         /* we found a free space large enough */
         sectorNumber = runStart
-        await this.setOffset(x, z, (sectorNumber << 8) | sectorsNeeded)
+        await this.setOffset(x, z, ((sectorNumber << 8) | sectorsNeeded) >>> 0)
         for (let i = 0; i < sectorsNeeded; ++i) {
           this.sectorFree[sectorNumber + i] = false
         }
@@ -210,14 +214,13 @@ class RegionFile {
         RegionFile.debug('SAVE ' + x + ', ' + z + ', ' + length + ' grow')
 
         sectorNumber = this.sectorFree.length
-        const stat = await fs.stat(this.fileName)
         const toGrow = sectorsNeeded * RegionFile.SECTOR_BYTES
-        await this.file.write(createFilledBuffer(toGrow, 0), 0, toGrow, stat.size)
+        await this.file.write(createFilledBuffer(toGrow, 0), 0, toGrow, sectorNumber * RegionFile.SECTOR_BYTES)
         for (let i = 0; i < sectorsNeeded; ++i) this.sectorFree.push(false)
         this.sizeDelta += RegionFile.SECTOR_BYTES * sectorsNeeded
 
         await this.writeChunk(sectorNumber, data, length)
-        await this.setOffset(x, z, (sectorNumber << 8) | sectorsNeeded)
+        await this.setOffset(x, z, ((sectorNumber << 8) | sectorsNeeded) >>> 0)
       }
     }
     await this.setTimestamp(x, z, Math.floor(Date.now() / 1000))
@@ -225,7 +228,7 @@ class RegionFile {
   }
 
   async writeChunk (sectorNumber, data, length) {
-    const buffer = Buffer.alloc(4 + 1 + length)
+    const buffer = Buffer.alloc(4 + length)
     buffer.writeUInt32BE(length, 0)
     buffer.writeUInt8(RegionFile.VERSION_DEFLATE, 4)
     data.copy(buffer, 5)
@@ -246,16 +249,16 @@ class RegionFile {
   }
 
   async setOffset (x, z, offset) {
-    this.offsets[x + z * 32] = offset
+    this.offsets[x + z * 32] = offset >>> 0
     const buffer = Buffer.alloc(4)
-    buffer.writeInt32BE(offset, 0)
+    buffer.writeUInt32BE(offset >>> 0, 0)
     await this.file.write(buffer, 0, buffer.length, (x + z * 32) * 4)
   }
 
   async setTimestamp (x, z, value) {
-    this.chunkTimestamps[x + z * 32] = value
+    this.chunkTimestamps[x + z * 32] = value >>> 0
     const buffer = Buffer.alloc(4)
-    buffer.writeInt32BE(value, 0)
+    buffer.writeUInt32BE(value >>> 0, 0)
     await this.file.write(buffer, 0, buffer.length, RegionFile.SECTOR_BYTES + (x + z * 32) * 4)
   }
 
