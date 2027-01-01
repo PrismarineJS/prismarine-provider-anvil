@@ -12,7 +12,34 @@ module.exports = (mcVersion, worldVersion, noSpan) => {
       const chunk = new Chunk()
       readSections(chunk, nbtd.Level.Sections)
       chunk.biomes = nbtd.Level.Biomes
+      const tileEntities = data.value?.Level?.value?.TileEntities?.value?.value
+      if (Array.isArray(tileEntities)) {
+        for (const rawEntity of tileEntities) {
+          if (rawEntity?.x && rawEntity?.y && rawEntity?.z) {
+            chunk.setBlockEntity(
+              { x: rawEntity.x.value & 0xf, y: rawEntity.y.value, z: rawEntity.z.value & 0xf },
+              nbt.comp(rawEntity)
+            )
+          }
+        }
+      }
       return chunk
+    }
+
+    function writeTileEntities (chunk, chunkXPos, chunkZPos) {
+      const entries = Object.entries(chunk.blockEntities || {})
+      if (entries.length === 0) return nbt.list()
+      const compounds = entries.map(([key, entity]) => {
+        const [rx, ry, rz] = key.split(',').map(Number)
+        const fields = entity.type === 'compound' ? entity.value : entity
+        return {
+          ...fields,
+          x: fields.x ?? nbt.int(chunkXPos * 16 + rx),
+          y: fields.y ?? nbt.int(ry),
+          z: fields.z ?? nbt.int(chunkZPos * 16 + rz)
+        }
+      })
+      return nbt.list(nbt.comp(compounds))
     }
 
     function prismarineChunkToNbt (chunk, chunkXPos, chunkZPos) {
@@ -25,6 +52,7 @@ module.exports = (mcVersion, worldVersion, noSpan) => {
             value: {
               Biomes: { value: chunk.biomes, type: 'intArray' },
               Sections: writeSections(chunk),
+              TileEntities: writeTileEntities(chunk, chunkXPos, chunkZPos),
               isLightOn: { // Vanilla server will discard light data if this is missing
                 type: 'byte',
                 value: 1
